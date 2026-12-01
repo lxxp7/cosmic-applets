@@ -153,6 +153,10 @@ impl State {
         self.item.name()
     }
 
+    pub fn item_id(&self) -> &str {
+        self.item.id()
+    }
+
     pub fn icon_handle(&self) -> &icon::Handle {
         &self.icon_handle
     }

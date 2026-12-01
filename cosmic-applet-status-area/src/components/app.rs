@@ -42,6 +42,21 @@ pub enum Msg {
     ToggleOverflow,
     HoveredOverflow,
     Token(TokenUpdate),
+    CursorMoved(window::Id, iced::Point),
+    LeftPressed(window::Id),
+    LeftReleased(window::Id),
+}
+
+/// Config key holding the user's icon order, as SNI ids.
+const ORDER_KEY: &str = "icon_order";
+/// Pointer travel before a press on an icon becomes a drag.
+const DRAG_THRESHOLD: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug)]
+struct IconDrag {
+    id: usize,
+    start: iced::Point,
+    dragging: bool,
 }
 
 #[derive(Default)]
@@ -56,12 +71,67 @@ pub(crate) struct App {
     hovered_menu: Option<usize>,
     scroll_states: BTreeMap<usize, DiscreteScrollState>,
     token_tx: Option<calloop::channel::Sender<TokenRequest>>,
+    /// Saved display order (SNI ids). Unknown items go after, in registration order.
+    order: Vec<String>,
+    drag: Option<IconDrag>,
+    cursor: iced::Point,
+    /// A drag just ended: swallow the click the button emits on release.
+    just_dragged: bool,
 }
 
 impl App {
     fn next_menu_id(&mut self) -> usize {
         self.max_menu_id += 1;
         self.max_menu_id
+    }
+
+    /// Menu ids in display order.
+    fn ordered_ids(&self) -> Vec<usize> {
+        let mut ids: Vec<usize> = self.menus.keys().copied().collect();
+        ids.sort_by_key(|id| {
+            let key = self.menus[id].item_id();
+            (self.order.iter().position(|o| o == key).unwrap_or(usize::MAX), *id)
+        });
+        ids
+    }
+
+    /// Size of one icon button along the panel.
+    fn icon_extent(&self) -> f32 {
+        let size = self.core.applet.suggested_size(true);
+        let pad = self.core.applet.suggested_padding(true).1;
+        let major = if self.core.applet.is_horizontal() { size.0 } else { size.1 };
+        (major + 2 * pad) as f32
+    }
+
+    /// Live reorder while dragging: put the dragged icon in the slot under the cursor.
+    fn drag_to_cursor(&mut self, dragged: usize) {
+        let visible = self.overflow_index().unwrap_or(self.menus.len()).max(1);
+        let main = if self.core.applet.is_horizontal() { self.cursor.x } else { self.cursor.y };
+        let target = ((main / self.icon_extent()).max(0.0) as usize).min(visible - 1);
+        let mut ids = self.ordered_ids();
+        let Some(from) = ids.iter().position(|&i| i == dragged) else { return };
+        if from == target {
+            return;
+        }
+        ids.remove(from);
+        ids.insert(target, dragged);
+        let mut order: Vec<String> =
+            ids.iter().map(|id| self.menus[id].item_id().to_string()).collect();
+        // Keep saved entries of items not running now, so their place survives.
+        order.extend(self.order.iter().filter(|o| !order.contains(o)).cloned().collect::<Vec<_>>());
+        self.order = order;
+    }
+
+    fn save_order(&self) {
+        use cosmic::cosmic_config::ConfigSet;
+        match cosmic::cosmic_config::Config::new(<Self as cosmic::Application>::APP_ID, 1) {
+            Ok(config) => {
+                if let Err(err) = config.set(ORDER_KEY, &self.order) {
+                    tracing::error!("Failed to save icon order: {err:?}");
+                }
+            }
+            Err(err) => tracing::error!("Failed to open config: {err:?}"),
+        }
     }
 
     fn next_popup_id(&mut self) -> window::Id {
@@ -107,7 +177,9 @@ impl App {
     fn view_overflow_popup(&self) -> cosmic::Element<'_, Msg> {
         // Render the overflow popup with the menus that are not shown in the main view
         let overflow_index = self.overflow_index().unwrap_or(0);
-        let children = self.menus.iter().skip(overflow_index).map(|(id, menu)| {
+        let ids = self.ordered_ids();
+        let children = ids.into_iter().skip(overflow_index).map(|id| (id, &self.menus[&id])).map(|(id, menu)| {
+            let id = &id;
             mouse_area(
                 menu_icon_button(&self.core.applet, menu).on_press_down(Msg::TogglePopup(*id)),
             )
@@ -139,9 +211,15 @@ impl cosmic::Application for App {
     const APP_ID: &'static str = "com.system76.CosmicAppletStatusArea";
 
     fn init(core: app::Core, _flags: ()) -> (Self, app::Task<Msg>) {
+        use cosmic::cosmic_config::ConfigGet;
+        let order = cosmic::cosmic_config::Config::new(Self::APP_ID, 1)
+            .ok()
+            .and_then(|c| c.get::<Vec<String>>(ORDER_KEY).ok())
+            .unwrap_or_default();
         (
             Self {
                 core,
+                order,
                 ..Self::default()
             },
             Task::none(),
@@ -164,6 +242,9 @@ impl cosmic::Application for App {
         match message {
             Msg::None => Task::none(),
             Msg::Activate(id) => {
+                if self.just_dragged || self.drag.is_some_and(|d| d.dragging) {
+                    return Task::none();
+                }
                 if let Some(token_tx) = self.token_tx.as_ref() {
                     let _ = token_tx.send(TokenRequest {
                         app_id: Self::APP_ID.to_string(),
@@ -251,7 +332,7 @@ impl cosmic::Application for App {
                             |_| Default::default(),
                             move |app: &mut Self| {
                                 let popup_id = app.next_popup_id();
-                                let i = app.menus.keys().position(|&i| i == id).unwrap();
+                                let i = app.ordered_ids().iter().position(|&i| i == id).unwrap();
                                 let (i, parent) = app
                                     .overflow_index()
                                     .and_then(|overflow_i| {
@@ -353,7 +434,7 @@ impl cosmic::Application for App {
                     |_| Default::default(),
                     move |app: &mut Self| {
                         let popup_id = app.next_popup_id();
-                        let i = app.menus.keys().position(|&i| i == id).unwrap();
+                        let i = app.ordered_ids().iter().position(|&i| i == id).unwrap();
 
                         let (i, parent) = app
                             .overflow_index()
@@ -406,6 +487,43 @@ impl cosmic::Application for App {
                     return Task::none();
                 };
                 scroll(id, menu.item.item_proxy().clone(), delta, orientation)
+            }
+            Msg::CursorMoved(window, position) => {
+                if Some(window) != self.core.main_window_id() {
+                    return Task::none();
+                }
+                self.cursor = position;
+                let Some(drag) = self.drag.as_mut() else {
+                    return Task::none();
+                };
+                if !drag.dragging && drag.start.distance(position) > DRAG_THRESHOLD {
+                    drag.dragging = true;
+                }
+                if drag.dragging {
+                    let id = drag.id;
+                    self.drag_to_cursor(id);
+                }
+                Task::none()
+            }
+            Msg::LeftPressed(window) => {
+                self.just_dragged = false;
+                if Some(window) == self.core.main_window_id() {
+                    self.drag = self.hovered_menu.map(|id| IconDrag {
+                        id,
+                        start: self.cursor,
+                        dragging: false,
+                    });
+                }
+                Task::none()
+            }
+            Msg::LeftReleased(_) => {
+                if let Some(drag) = self.drag.take() {
+                    if drag.dragging {
+                        self.just_dragged = true;
+                        self.save_order();
+                    }
+                }
+                Task::none()
             }
             Msg::Surface(a) => {
                 return cosmic::task::message(cosmic::Action::Surface(a));
@@ -520,9 +638,18 @@ impl cosmic::Application for App {
             subscriptions.push(menu.subscription(is_open).with(*id).map(Msg::StatusMenu));
         }
         subscriptions.push(activation_token_subscription(0).map(Msg::Token));
-        subscriptions.push(event::listen_with(|e, status, _| match (e, status) {
+        subscriptions.push(event::listen_with(|e, status, window| match (e, status) {
             (Mouse(mouse::Event::WheelScrolled { delta }), event::Status::Ignored) => {
                 Some(Msg::WheelScrolled(delta))
+            }
+            (Mouse(mouse::Event::CursorMoved { position }), _) => {
+                Some(Msg::CursorMoved(window, position))
+            }
+            (Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), _) => {
+                Some(Msg::LeftPressed(window))
+            }
+            (Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), _) => {
+                Some(Msg::LeftReleased(window))
             }
             _ => None,
         }));
@@ -534,10 +661,12 @@ impl cosmic::Application for App {
         let overflow_index = self.overflow_index();
 
         let children = self
-            .menus
-            .iter()
+            .ordered_ids()
+            .into_iter()
             .take(overflow_index.unwrap_or(self.menus.len()))
+            .map(|id| (id, &self.menus[&id]))
             .map(|(id, menu)| {
+                let id = &id;
                 mouse_area(menu_icon_button(&self.core.applet, menu).on_press(Msg::Activate(*id)))
                     .on_right_press(Msg::TogglePopup(*id))
                     .on_enter(Msg::Hovered(Some(*id)))
